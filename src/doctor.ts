@@ -365,7 +365,16 @@ export function discoverExtensionToken(): string | null {
   return null;
 }
 
-function extractTokenViaBinaryRead(dir: string, tokenRe: RegExp): string | null {
+/**
+ * Scan a LevelDB directory for the extension auth token.
+ *
+ * Files are processed in LevelDB order: WAL (.log) files before SSTables
+ * (.ldb), and within each type by file number descending (higher = newer).
+ * mtime-based ordering is unreliable because compaction rewrites .ldb files.
+ *
+ * Exported for unit testing.
+ */
+export function extractTokenViaBinaryRead(dir: string, tokenRe: RegExp): string | null {
   // LevelDB fragments strings across byte boundaries, so we can't search
   // for the full extension ID or "auth-token" as contiguous ASCII. Instead,
   // search for a short prefix of the extension ID that reliably appears as
@@ -387,9 +396,16 @@ function extractTokenViaBinaryRead(dir: string, tokenRe: RegExp): string | null 
       .map(f => path.join(dir, f));
   } catch { return null; }
 
-  // Sort by mtime descending so we find the freshest token first
+  // Sort by LevelDB semantics: .log (WAL) files contain the most recent writes
+  // and come first; within each type, higher file number = newer.
+  // mtime is unreliable because compaction rewrites .ldb files.
   files.sort((a, b) => {
-    try { return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs; } catch { return 0; }
+    const aIsLog = a.endsWith('.log');
+    const bIsLog = b.endsWith('.log');
+    if (aIsLog !== bIsLog) return aIsLog ? -1 : 1;
+    const aNum = parseInt(path.basename(a), 10) || 0;
+    const bNum = parseInt(path.basename(b), 10) || 0;
+    return bNum - aNum;
   });
 
   for (const file of files) {
@@ -400,8 +416,11 @@ function extractTokenViaBinaryRead(dir: string, tokenRe: RegExp): string | null 
     if (data.indexOf(extIdPrefix) === -1) continue;
 
     // Strategy 1: scan after each occurrence of the extension ID prefix
-    // for base64url tokens within a 500-byte window
+    // for base64url tokens within a 500-byte window.
+    // Collect ALL matches and keep the last one — LevelDB WAL files are
+    // append-only, so later entries (higher offsets) are more recent writes.
     let idx = 0;
+    let lastToken: string | null = null;
     while (true) {
       const pos = data.indexOf(extIdPrefix, idx);
       if (pos === -1) break;
@@ -412,14 +431,16 @@ function extractTokenViaBinaryRead(dir: string, tokenRe: RegExp): string | null 
       const m = window.match(tokenRe);
       if (m && validateBase64urlToken(m[1])) {
         // Make sure this isn't another extension ID that happens to match
-        if (m[1] !== PLAYWRIGHT_EXTENSION_ID) return m[1];
+        if (m[1] !== PLAYWRIGHT_EXTENSION_ID) lastToken = m[1];
       }
       idx = pos + 1;
     }
+    if (lastToken) return lastToken;
 
     // Strategy 2 (fallback): original approach using full extension ID + auth-token key
     const keyBuf = Buffer.from('auth-token');
     idx = 0;
+    let lastFallbackToken: string | null = null;
     while (true) {
       const kp = data.indexOf(keyBuf, idx);
       if (kp === -1) break;
@@ -428,10 +449,11 @@ function extractTokenViaBinaryRead(dir: string, tokenRe: RegExp): string | null 
       if (data.indexOf(extIdBuf, contextStart) !== -1 && data.indexOf(extIdBuf, contextStart) < kp) {
         const after = data.subarray(kp + keyBuf.length, kp + keyBuf.length + 200).toString('latin1');
         const m = after.match(tokenRe);
-        if (m && validateBase64urlToken(m[1])) return m[1];
+        if (m && validateBase64urlToken(m[1])) lastFallbackToken = m[1];
       }
       idx = kp + 1;
     }
+    if (lastFallbackToken) return lastFallbackToken;
   }
   return null;
 }

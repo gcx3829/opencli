@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
+  extractTokenViaBinaryRead,
   readTokenFromShellContent,
   renderBrowserDoctorReport,
   upsertShellToken,
@@ -7,6 +11,100 @@ import {
   upsertTomlConfigToken,
   upsertJsonConfigToken,
 } from './doctor.js';
+
+// Extension ID prefix embedded in LevelDB entries
+const EXT_PREFIX = 'mmlmfjh';
+const TOKEN_RE = /([A-Za-z0-9_-]{40,50})/;
+
+// Build a 40-char base64url token from 30 deterministic bytes (passes validateBase64urlToken)
+function makeToken(fillByte: number): string {
+  return Buffer.alloc(30, fillByte).toString('base64url');
+}
+
+// Build a Buffer that mimics a LevelDB file entry containing the given token
+function makeLevelDbEntry(token: string): Buffer {
+  return Buffer.from(`\x00data${EXT_PREFIX}monkocbjadbfplnigmagldckm\x00${token}\x00`, 'latin1');
+}
+
+// Regression: after token rotation the new token lands in the WAL (.log),
+// but old SSTables (.ldb) keep the previous token. Compaction can give .ldb
+// a newer mtime, so mtime-based sorting returns the stale token instead.
+describe('extractTokenViaBinaryRead file ordering', () => {
+  let tmpDir = '';
+
+  afterEach(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('prefers .log over .ldb even when .ldb has a newer mtime', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-leveldb-'));
+    const oldToken = makeToken(0x01);
+    const newToken = makeToken(0x02);
+
+    // Old token in a .ldb SSTable
+    const ldbPath = path.join(tmpDir, '000001.ldb');
+    fs.writeFileSync(ldbPath, makeLevelDbEntry(oldToken));
+
+    // New token in the WAL (.log)
+    const logPath = path.join(tmpDir, '000002.log');
+    fs.writeFileSync(logPath, makeLevelDbEntry(newToken));
+
+    // Simulate the bug: give .ldb a newer mtime (as happens after compaction)
+    const future = new Date(Date.now() + 60_000);
+    fs.utimesSync(ldbPath, future, future);
+
+    expect(extractTokenViaBinaryRead(tmpDir, TOKEN_RE)).toBe(newToken);
+  });
+
+  it('prefers higher-numbered .log when multiple .log files exist', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-leveldb-'));
+    const oldToken = makeToken(0x01);
+    const newToken = makeToken(0x02);
+
+    const oldLogPath = path.join(tmpDir, '000001.log');
+    fs.writeFileSync(oldLogPath, makeLevelDbEntry(oldToken));
+
+    const newLogPath = path.join(tmpDir, '000003.log');
+    fs.writeFileSync(newLogPath, makeLevelDbEntry(newToken));
+
+    // Give old .log a newer mtime
+    const future = new Date(Date.now() + 60_000);
+    fs.utimesSync(oldLogPath, future, future);
+
+    expect(extractTokenViaBinaryRead(tmpDir, TOKEN_RE)).toBe(newToken);
+  });
+
+  it('prefers higher-numbered .ldb when no .log file has a token', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-leveldb-'));
+    const oldToken = makeToken(0x01);
+    const newToken = makeToken(0x02);
+
+    fs.writeFileSync(path.join(tmpDir, '000001.ldb'), makeLevelDbEntry(oldToken));
+    fs.writeFileSync(path.join(tmpDir, '000005.ldb'), makeLevelDbEntry(newToken));
+
+    expect(extractTokenViaBinaryRead(tmpDir, TOKEN_RE)).toBe(newToken);
+  });
+
+  it('returns the last token when a single WAL file has multiple versions', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-leveldb-'));
+    const oldToken = makeToken(0x01);
+    const newToken = makeToken(0x02);
+
+    // Simulate a WAL file that recorded the old value first, then a rotation
+    // appended the new value — both entries exist in the same file.
+    const combined = Buffer.concat([makeLevelDbEntry(oldToken), makeLevelDbEntry(newToken)]);
+    fs.writeFileSync(path.join(tmpDir, '000001.log'), combined);
+
+    expect(extractTokenViaBinaryRead(tmpDir, TOKEN_RE)).toBe(newToken);
+  });
+
+  it('returns null when no entry contains the extension prefix', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-leveldb-'));
+    fs.writeFileSync(path.join(tmpDir, '000001.log'), Buffer.from('no token here'));
+
+    expect(extractTokenViaBinaryRead(tmpDir, TOKEN_RE)).toBeNull();
+  });
+});
 
 describe('shell token helpers', () => {
   it('reads token from shell export', () => {
